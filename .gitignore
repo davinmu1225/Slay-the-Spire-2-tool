@@ -1,0 +1,10 @@
+node_modules/
+build/
+dist/
+# Electron 打包產物（單檔常 >100MB，勿推 GitHub）
+release/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example

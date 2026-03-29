@@ -1,0 +1,70 @@
+{
+  "name": "react-example",
+  "private": true,
+  "version": "0.0.0",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port=3000 --host=0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview",
+    "start:proxy": "node ./server/gemini-proxy.mjs",
+    "clean": "rm -rf dist",
+    "lint": "tsc --noEmit",
+    "dev:desktop": "concurrently \"vite --port=3000 --host=0.0.0.0\" \"wait-on http://localhost:3000 && electron .\"",
+    "pack:exe": "npm run build && electron-packager . liupai-advisor --platform=win32 --arch=x64 --out=release --overwrite --prune=true --asar",
+    "scrape:sts2tools:cards:zh": "node ./scripts/scrape_sts2tools_cards.mjs",
+    "sync:cards": "node ./scripts/sync_card_catalog_from_api.mjs",
+    "build:card-effects": "node ./scripts/build_card_effect_map.mjs",
+    "test:ocr": "node ./scripts/ocr-smoke-test.mjs",
+    "test:silent-215010": "tsx ./scripts/verify-silent-215010.ts",
+    "test:screenshot-sim": "tsx ./scripts/simulate-screenshot-archetype-test.ts",
+    "test:live-pct": "tsx ./scripts/test-tier-pick-affects-live-pct.ts",
+    "test:ocr-full": "tsx ./scripts/test-ocr-full-pipeline.ts",
+    "benchmark:ocr": "node ./scripts/benchmark-ocr-rapid-vs-tess.mjs"
+  },
+  "dependencies": {
+    "@google/genai": "^1.29.0",
+    "@tailwindcss/vite": "^4.1.14",
+    "@vitejs/plugin-react": "^5.0.4",
+    "cheerio": "^1.2.0",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "opencc-js": "^1.0.5",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tesseract.js": "^7.0.0",
+    "vite": "^6.2.0"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "autoprefixer": "^10.4.21",
+    "concurrently": "^9.2.1",
+    "electron": "^37.4.0",
+    "electron-builder": "^26.0.12",
+    "electron-packager": "^17.1.2",
+    "tailwindcss": "^4.1.14",
+    "tsx": "^4.21.0",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.0",
+    "wait-on": "^9.0.1"
+  },
+  "build": {
+    "appId": "com.example.deckadvisor",
+    "productName": "流派建議",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": "portable"
+    }
+  }
+}
