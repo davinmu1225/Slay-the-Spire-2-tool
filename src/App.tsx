@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, Info, Layers, Search, Sparkles } from 'lucid
 import { Converter } from 'opencc-js';
 import { CharacterType, DesktopSourceInfo, ScoringResult, Tier, ViewType } from './types'; // 含 Electron 擷取型別
 import { ARCHETYPE_GUIDES, CARDS, STARTERS } from './constants';
-import { calcArchetypeLiveScores } from './utils/scoring';
+import { calcArchetypeLiveScores, normalizeName } from './utils/scoring';
 import { matchOcrPerCellTexts, matchOcrTextToCards, type OcrCardHit } from './utils/ocrMatch'; // OCR 對牌表（整張／分格）
 import { isGeminiOcrConfigured, isRapidOcrProxyEnabled, runUnifiedOneClickOcr } from './utils/ocrUnified'; // 單一圖片識別管線
 import { resolveCardEffectTraditional } from './utils/cardEffectLookup'; // 圖鑑能力（繁中優先，與卡牌圖鑑同源）
@@ -28,6 +28,49 @@ const TIER_COLORS: Record<Tier, string> = {
 const LS_ONBOARDING_DISMISSED = 'liupai-onboarding-dismissed';
 /** localStorage：使用說明是否收合（'1' = 已收合） */
 const LS_GUIDE_COLLAPSED = 'liupai-guide-collapsed';
+/** localStorage：已存檔的牌庫快照（可跨關頁隔天恢復） */
+const LS_SAVED_DECK_V1 = 'liupai-saved-deck-v1';
+
+/** 牌庫存檔結構：保留職業與當前模擬牌庫張數 */
+type SavedDeckSnapshotV1 = {
+  v: 1;
+  savedAt: number;
+  char: CharacterType;
+  pickedCounts: Record<string, number>;
+  manualDeck: string;
+};
+
+/** 讀取 localStorage 的存檔快照（容錯：失敗就回傳 null） */
+function getSavedDeckSnapshotV1(): SavedDeckSnapshotV1 | null {
+  if (typeof window === 'undefined') return null; // 伺服器渲染保護
+  try {
+    const raw = localStorage.getItem(LS_SAVED_DECK_V1);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedDeckSnapshotV1> | null;
+    if (!parsed || parsed.v !== 1) return null;
+    const validChars: CharacterType[] = ['Ironclad', 'Silent', 'Regent', 'Necrobinder', 'Defect', 'Colorless']; // 合法職業白名單
+    if (!parsed.char || !validChars.includes(parsed.char as CharacterType)) return null; // 防止讀到非法字串
+    if (!parsed.pickedCounts || typeof parsed.pickedCounts !== 'object') return null;
+
+    // 清理掉非 number 的值，並剔除 0 或負數，避免 UI/計算異常
+    const cleanedPickedCounts: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed.pickedCounts as Record<string, unknown>)) {
+      if (typeof v === 'number' && v > 0) cleanedPickedCounts[k] = v;
+    }
+    const cleanedManualDeck = typeof parsed.manualDeck === 'string' ? parsed.manualDeck : '';
+
+    const savedAt = typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now();
+    return {
+      v: 1,
+      savedAt,
+      char: parsed.char as CharacterType,
+      pickedCounts: cleanedPickedCounts,
+      manualDeck: cleanedManualDeck,
+    };
+  } catch {
+    return null; // 隱私模式、資料被改壞等狀況下不影響使用
+  }
+}
 
 const CHARACTER_OPTIONS: Array<{ id: CharacterType; icon: string; label: string; blurb: string }> = [
   { id: 'Ironclad', icon: '🛡', label: '鐵甲', blurb: '力量、防禦、消耗' },
@@ -93,17 +136,24 @@ function guidePopoverPosition(anchor: GuideCardPreviewState['anchor']): React.CS
 }
 
 export default function App() {
+  /** 初次載入：若你之前按過「存檔」，就直接把牌庫恢復回來 */
+  const initialSavedDeck = getSavedDeckSnapshotV1(); // 讀 localStorage 一次（純計算，非 hook）
+  /** 初次載入：顯示「已存檔」時間用 */
+  const initialSavedAt = initialSavedDeck?.savedAt ?? null; // 只要存在就顯示
+
   const [view, setView] = useState<ViewType>('advisor');
-  const [char, setChar] = useState<CharacterType | ''>('');
+  const [char, setChar] = useState<CharacterType | ''>(initialSavedDeck?.char ?? '');
   const [libraryCharFilter, setLibraryCharFilter] = useState<LibraryCharFilter>('ALL'); // 圖鑑預設全職業
   const [librarySearch, setLibrarySearch] = useState(''); // 圖鑑關鍵字（繁簡皆會正規成簡體比對）
-  const [pickedCounts, setPickedCounts] = useState<Record<string, number>>({});
+  const [pickedCounts, setPickedCounts] = useState<Record<string, number>>(initialSavedDeck?.pickedCounts ?? {});
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [guidesByChar, setGuidesByChar] = useState(ARCHETYPE_GUIDES);
 
-  const [manualDeck, setManualDeck] = useState('');
+  const [manualDeck, setManualDeck] = useState<string>(initialSavedDeck?.manualDeck ?? '');
   const [quickSearch, setQuickSearch] = useState('');
   const [tierFilter, setTierFilter] = useState<Tier | 'ALL'>('S');
+  const [savedDeckAt, setSavedDeckAt] = useState<number | null>(initialSavedAt);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null); // 存檔成功後短暫顯示
 
   /** 新手頂部引導條（可「知道了」關閉並寫入 localStorage） */
   const [showOnboarding, setShowOnboarding] = useState(() => {
@@ -139,6 +189,9 @@ export default function App() {
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false); // 視窗選擇器開關
   const [desktopSources, setDesktopSources] = useState<DesktopSourceInfo[]>([]); // 可擷取來源清單
   const fileInputRef = useRef<HTMLInputElement | null>(null); // 隱藏檔案輸入（瀏覽器／後備）
+
+  /** 截圖讀牌面板顯示開關：預設隱藏，避免資訊一開始就塞太多 */
+  const [ocrPanelShown, setOcrPanelShown] = useState(false);
 
   /** 攻略段落內點牌名後，浮層預覽圖鑑能力（含錨點） */
   const [guideCardPreview, setGuideCardPreview] = useState<GuideCardPreviewState | null>(null);
@@ -339,11 +392,23 @@ export default function App() {
         key: e.key,
       }));
     const catalogRows: Extract<QuickMatchRow, { matchFrom: 'catalog' }>[] = [];
+    const catalogByCanonical = new Map<string, CatalogCardRow>(); // 簡體鍵對應圖鑑列（補繁體名與效果搜尋）
+    for (const row of catalogAllCards) {
+      if (row.character !== char) continue;
+      catalogByCanonical.set(normalizeName(row.nameZhCn), row); // 與 scoring 同規則
+    }
     for (const c of allCardsForChar) {
       if (inGuide.has(c.cn)) continue; // 指南已列出的改由 guideRows 顯示
+      const cat = catalogByCanonical.get(normalizeName(c.cn)); // 同職業圖鑑列
       const cnN = normalizeSearchText(c.cn);
       const enN = normalizeSearchText(c.en);
-      if (!cnN.includes(q) && !enN.includes(q)) continue;
+      const twN = cat ? normalizeSearchText(cat.nameZhTw || '') : ''; // 繁體牌名（游民等站與簡中並列時可命中）
+      const fx = cat
+        ? normalizeSearchText(`${cat.effectZhCn || ''} ${cat.effectZhTw || ''}`)
+        : ''; // 效果關鍵字
+      const hit =
+        cnN.includes(q) || enN.includes(q) || (twN && twN.includes(q)) || (fx && fx.includes(q)); // 四路比對
+      if (!hit) continue;
       catalogRows.push({ matchFrom: 'catalog', card: c.cn, tier: c.tier, key: `catalog-${c.cn}` });
     }
     catalogRows.sort((a, b) => {
@@ -351,7 +416,7 @@ export default function App() {
       return order[a.tier] - order[b.tier] || a.card.localeCompare(b.card, 'zh-Hans');
     });
     return [...guideRows, ...catalogRows].slice(0, 12);
-  }, [quickSearch, searchEntries, allCardsForChar, char]);
+  }, [quickSearch, searchEntries, allCardsForChar, char, catalogAllCards]);
 
   /** 本輪模擬牌庫總張數（含重複），給使用者即時回饋 */
   const pickedDeckTotalCount = useMemo(
@@ -393,6 +458,56 @@ export default function App() {
     setPickedCounts({});
     setManualDeck('');
   };
+
+  /** 刪除指定牌（把張數歸零） */
+  const deletePickedCard = useCallback((cardName: string) => {
+    setPickedCounts((prev) => {
+      const next = { ...prev }; // 複製再刪，避免直接改動 state 物件
+      delete next[cardName];
+      return next;
+    });
+  }, []);
+
+  /** 把目前職業 + 牌庫快照寫入 localStorage（對應你說的「存檔」） */
+  const saveCurrentDeckSnapshot = useCallback(() => {
+    if (!char) return; // 沒選職業就不存
+    const snapshot: SavedDeckSnapshotV1 = {
+      v: 1,
+      savedAt: Date.now(),
+      char,
+      pickedCounts,
+      manualDeck,
+    };
+    try {
+      localStorage.setItem(LS_SAVED_DECK_V1, JSON.stringify(snapshot));
+      setSavedDeckAt(snapshot.savedAt);
+      setSaveNotice('已存檔：隔天重開會自動恢復你選的牌');
+      window.setTimeout(() => setSaveNotice(null), 2500);
+    } catch {
+      setSaveNotice('存檔失敗：可能是瀏覽器限制 localStorage');
+      window.setTimeout(() => setSaveNotice(null), 2500);
+    }
+  }, [char, manualDeck, pickedCounts]);
+
+  /** 清除本地已存檔快照（你要「不要隔天恢復」就用這個） */
+  const clearSavedDeckSnapshot = useCallback(() => {
+    try {
+      localStorage.removeItem(LS_SAVED_DECK_V1);
+    } catch {
+      /* 忽略 */
+    }
+    setSavedDeckAt(null);
+    setSaveNotice('已清除已存檔快照');
+    window.setTimeout(() => setSaveNotice(null), 1500);
+  }, []);
+
+  /** 目前已選牌清單（用於畫面展示 + 刪除） */
+  const pickedCardEntries = useMemo(() => {
+    const entries = Object.entries(pickedCounts).filter(
+      (entry): entry is [string, number] => typeof entry[1] === 'number' && entry[1] > 0,
+    ); // 用型別守衛確保二值是 number
+    return entries.sort((a, b) => a[0].localeCompare(b[0], 'zh-Hans')); // 用鍵值排序，穩定
+  }, [pickedCounts]);
 
   /** 關閉新手引導並記住，避免每次進站都出現 */
   const dismissOnboarding = useCallback(() => {
@@ -810,7 +925,7 @@ export default function App() {
             </section>
 
             <details
-              className="app-panel p-3 sm:p-4"
+              className="app-panel p-3 sm:p-4 border border-[var(--gold)]/25 bg-[rgba(201,167,92,0.05)]"
               open={guideDetailsOpen}
               onToggle={(e) => {
                 const el = e.currentTarget;
@@ -907,12 +1022,89 @@ export default function App() {
                       <Layers className="w-5 h-5 text-[var(--gold)] shrink-0" aria-hidden />
                       <span className="text-sm text-[var(--tm)] font-medium">本輪模擬牌庫</span>
                     </div>
-                    <span
-                      className={`font-cinzel text-lg tabular-nums font-semibold ${pickedDeckTotalCount > 0 ? 'text-[var(--gold)]' : 'text-[var(--td)]'}`}
-                    >
-                      {pickedDeckTotalCount} 張
-                    </span>
+                    <div className="flex items-center gap-2 flex-wrap justify-end">
+                      <span
+                        className={`font-cinzel text-lg tabular-nums font-semibold ${
+                          pickedDeckTotalCount > 0 ? 'text-[var(--gold)]' : 'text-[var(--td)]'
+                        }`}
+                      >
+                        {pickedDeckTotalCount} 張
+                      </span>
+                      <button
+                        type="button"
+                        onClick={saveCurrentDeckSnapshot}
+                        disabled={!char}
+                        className="px-3 py-2 text-sm font-medium border border-[var(--bdr)] rounded-lg bg-black/20 hover:border-[var(--gold)] hover:bg-[var(--gold)]/10 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="把目前職業與選牌存到本機，隔天重開可自動恢復"
+                      >
+                        存檔
+                      </button>
+                      {savedDeckAt ? (
+                        <button
+                          type="button"
+                          onClick={clearSavedDeckSnapshot}
+                          className="px-3 py-2 text-sm font-medium border border-[var(--bdr)] rounded-lg bg-black/20 hover:border-[var(--rl)] hover:bg-[rgba(255,77,79,0.10)] transition-colors"
+                          title="清除已存檔快照（隔天重開就不會再自動恢復）"
+                        >
+                          清除已存檔
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
+
+                  {saveNotice ? (
+                    <div className="text-sm text-[var(--gold)] border border-[var(--gold)]/30 bg-[rgba(201,167,92,0.08)] rounded-lg px-3 py-2">
+                      {saveNotice}
+                    </div>
+                  ) : null}
+
+                  <div className="text-xs text-[var(--td)] leading-relaxed border border-white/[0.06] bg-[rgba(0,0,0,0.15)] rounded-lg px-3 py-2">
+                    <span className="text-[var(--gold)] font-medium">存檔怎麼用：</span>
+                    你在「選職業 + 加牌」到一半後按下 <span className="text-[var(--tx)] font-medium">存檔</span>，隔天重開同一個頁面（同一個瀏覽器）就會自動恢復職業與牌庫。
+                    你中途有刪除/再加牌想要更新隔天內容，請再按一次 <span className="text-[var(--tx)] font-medium">存檔</span>。
+                    {savedDeckAt ? (
+                      <span className="block mt-1">
+                        目前偵測到上次存檔時間：<span className="text-[var(--tm)]">{new Date(savedDeckAt).toLocaleString()}</span>
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {pickedDeckTotalCount > 0 ? (
+                    <div className="app-panel-muted rounded-xl p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="font-cinzel text-base text-[var(--gold)] tracking-wider">目前已選牌（可刪除）</h3>
+                        <button
+                          type="button"
+                          onClick={() => setPickedCounts({})}
+                          className="text-sm px-3 py-2 border border-[var(--bdr)] rounded-lg bg-black/15 hover:border-[var(--rl)] hover:text-[var(--rl)] transition-colors"
+                          title="清空這次模擬牌庫（不影響已存檔快照）"
+                        >
+                          清空本輪
+                        </button>
+                      </div>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {pickedCardEntries.map(([cardName, count]) => (
+                          <div
+                            key={cardName}
+                            className="flex items-center gap-2 px-3 py-2 border border-[var(--bdr)] rounded-lg bg-black/20 hover:border-[var(--gold)]/35 transition-colors"
+                          >
+                            <span className="text-sm text-[var(--tx)]">{displayCardNameZh(cardName)}</span>
+                            <span className="text-xs px-2 py-0.5 rounded border border-[var(--gold)]/25 text-[var(--tm)] bg-[rgba(201,167,92,0.08)]">
+                              {count} 張
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => deletePickedCard(cardName)}
+                              className="text-xs px-2 py-1 rounded border border-[var(--bdr)] text-[var(--td)] hover:border-[var(--rl)] hover:text-[var(--rl)] transition-colors"
+                              title="刪除此牌（把張數歸零）"
+                            >
+                              刪除
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
 
                   {pickedDeckTotalCount === 0 ? (
                     <div className="rounded-xl border border-[var(--teal)]/30 bg-[rgba(110,184,168,0.08)] px-4 py-3 text-sm text-[var(--tm)] leading-relaxed">
@@ -924,7 +1116,8 @@ export default function App() {
                   ) : null}
 
                   <div className="grid grid-cols-1 xl:grid-cols-[1fr_1fr] gap-4 xl:gap-6">
-                  <div className="app-workspace-col app-workspace-col--a order-2 xl:order-1 p-3 sm:p-4 min-w-0">
+                  {/* 流派推薦區塊：只用「青綠」做區分（避免顏色種類過多） */}
+                  <div className="app-workspace-col app-workspace-col--a order-2 xl:order-1 p-3 sm:p-4 min-w-0 border border-[var(--teal)]/25 bg-[rgba(110,184,168,0.05)] rounded-xl">
                     <div className="mb-3 space-y-1">
                       <h2 className="font-cinzel text-base text-[var(--gold)] tracking-wider flex items-center gap-2">
                         <span className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--gold)]/15 text-xs font-sans text-[var(--gold)]">2</span>
@@ -967,8 +1160,8 @@ export default function App() {
                               </div>
                             </button>
                             <div className="px-3 pb-2">
-                              <div className="h-1.5 rounded bg-black/20 overflow-hidden">
-                                <div className="h-full bg-gradient-to-r from-[var(--purple)] to-[var(--gold)]" style={{ width: `${arch.pct}%` }} />
+                                  <div className="h-1.5 rounded bg-black/20 overflow-hidden">
+                                <div className="h-full bg-gradient-to-r from-[var(--teal)] to-[var(--gold)]" style={{ width: `${arch.pct}%` }} />
                               </div>
                             </div>
                             {isOpen && (
@@ -1075,7 +1268,8 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="app-workspace-col app-workspace-col--b app-play-col-sticky order-1 xl:order-2 p-3 sm:p-4 min-w-0">
+                  {/* 加牌與牌表區塊：只用「金色」做區分（避免顏色種類過多） */}
+                  <div className="app-workspace-col app-workspace-col--b app-play-col-sticky order-1 xl:order-2 p-3 sm:p-4 min-w-0 border border-[var(--gold)]/25 bg-[rgba(201,167,92,0.05)] rounded-xl">
                     <div className="mb-3 space-y-1.5">
                       <h2 className="font-cinzel text-base text-[var(--gold)] tracking-wider flex flex-wrap items-center gap-2">
                         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-[var(--teal)]/15 text-xs font-sans text-[var(--teal)]">1</span>
@@ -1268,10 +1462,12 @@ export default function App() {
                     )}
                   </div>
 
-                  <details
-                    className="app-panel col-span-1 xl:col-span-2 overflow-hidden p-0 shadow-lg group"
-                    defaultOpen={false}
-                  >
+                  {/* 截圖讀牌：預設隱藏，只在你想用 OCR 時才展開，減少一開始資訊量 */}
+                  {ocrPanelShown ? (
+                    <details
+                      className="app-panel col-span-1 xl:col-span-2 overflow-hidden p-0 shadow-lg group"
+                      defaultOpen={false}
+                    >
                     <summary className="cursor-pointer list-none border-b border-white/[0.06] bg-[rgba(0,0,0,0.2)] p-3 [&::-webkit-details-marker]:hidden flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                       <div className="flex items-center gap-2 flex-wrap min-w-0">
                         <ChevronDown className="w-4 h-4 shrink-0 text-[var(--gold)] transition-transform group-open:rotate-180" aria-hidden />
@@ -1440,7 +1636,35 @@ export default function App() {
                         </>
                       )}
                     </div>
-                  </details>
+                    </details>
+                  ) : (
+                    <div className="app-panel col-span-1 xl:col-span-2 p-0 shadow-lg overflow-hidden bg-[rgba(201,167,92,0.05)] border border-[var(--gold)]/25">
+                      <button
+                        type="button"
+                        onClick={() => setOcrPanelShown(true)}
+                        className="w-full px-3 py-2.5 flex items-center justify-between gap-3 hover:bg-[rgba(201,167,92,0.08)] transition-colors"
+                        title="展開截圖讀牌（進階）"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <ChevronRight className="w-4 h-4 shrink-0 text-[var(--gold)]" aria-hidden />
+                          <span className="font-cinzel text-sm text-[var(--gold)] tracking-wider truncate">進階：截圖讀牌</span>
+                        </span>
+                        {geminiOcrOn ? (
+                          <span className="text-xs px-1.5 py-0.5 rounded border border-[var(--teal)] text-[var(--teal)] bg-[var(--teal)]/10 shrink-0">
+                            雲端讀圖
+                          </span>
+                        ) : rapidOcrOn ? (
+                          <span className="text-xs px-1.5 py-0.5 rounded border border-[var(--gold)] text-[var(--gold-bright)] bg-[rgba(201,167,92,0.10)] shrink-0">
+                            本機進階辨識
+                          </span>
+                        ) : (
+                          <span className="text-xs px-1.5 py-0.5 rounded border border-[var(--bdr)] text-[var(--td)] bg-black/20 shrink-0">
+                            瀏覽器辨識
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  )}
                 </div>
                 </div>
               )}
